@@ -1,0 +1,88 @@
+{
+  "anchor_address": "0x6b8A8E0231EBE541EB5225873BdD8DCF12e17E2A",
+  "purpose": "gas only: DilithiumAnchor deployment + daily tip anchors on Base and Polygon; not a treasury wallet",
+  "approved_for_publication": "2026-12-22",
+  "measured_gas_2026_12_22": {
+    "method": "eth_estimateGas with deployed-bytecode state override; solc 0.8.26 optimizer 200; creation 646 bytes, runtime 618 bytes",
+    "base": {
+      "deploy": 189606,
+      "first_anchor": 249180,
+      "daily_anchor": 138658,
+      "total_30_anchors_plus_deploy": 4459868,
+      "gas_price_gwei_at_estimate": 0.006,
+      "estimated_cost_eth": 0.00002676,
+      "recommended_funding": "0.001 ETH"
+    },
+    "polygon": {
+      "deploy": 189606,
+      "first_anchor": 265267,
+      "daily_anchor": 148778,
+      "total_30_anchors_plus_deploy": 4769435,
+      "gas_price_gwei_at_estimate": 275,
+      "estimated_cost_pol": 1.3116,
+      "recommended_funding": "10 POL"
+    }
+  },
+  "base": {
+    "contract": "0xf3ae4100afc9ae9aef857479e2387292367d9dc8",
+    "anchors": [
+      {
+        "height": 28,
+        "tip": "5794b53c857bb10a3ca85ae1d076434647889ee9a6afd903f7261425c1eb5133",
+        "tx": "0xdd0af3e10485afd218b1bb688807c8b6208c1b76d22d9f15b1bd5afcb41778d6",
+        "block": 73894544,
+        "at": "2026-12-22T19:54:47.671Z"
+      }
+    ],
+    "deploy_tx": "0x4e5cd0fb3551d9d9888b2f61a304414960f9d0fa955a854142f871295d6e80ac",
+    "deploy_block": 73894464,
+    "deployed_at": "2026-12-22T19:54:31.890Z",
+    "contract_v2": "0x3bad1bd4461a7b0eb60195a3031322834875c71d",
+    "deploy_v2_tx": "0xebd8ecca776d1c30824176cdef7f6a91eb9080a7d8037d68c47e2a5ad442ef93",
+    "deploy_v2_block": 73932703,
+    "deploy_v2_gas_used": 262300,
+    "deployed_v2_at": "2026-12-22T22:01:59.875Z",
+    "anchors_v2": [
+      {
+        "height": 31,
+        "tip": "544ef8bb5671f002e6faba139053b8a454752cf321416b0a7a2fcfe06ff0208e",
+        "merkle_root": "1dba77da38c84544ac9dc118e7403fc75197456e16054a85ad51ad5e6a94f557",
+        "tx": "0x282890beaf2067324c879df194c9fc66500aac6a2971aed8ce1f89586d737d17",
+        "block": 73932799,
+        "gas_used": 246571,
+        "at": "2026-12-22T22:02:18.819Z"
+      }
+    ]
+  },
+  "polygon": {
+    "contract": "0xf3ae4100afc9ae9aef857479e2387292367d9dc8",
+    "anchors": [
+      {
+        "height": 28,
+        "tip": "5794b53c857bb10a3ca85ae1d076434647889ee9a6afd903f7261425c1eb5133",
+        "tx": "0x99920ef18ef868d0496e4ff9052537db92be692c96446bde8e3f5631dc75f2d3",
+        "block": 99509178,
+        "at": "2026-12-22T19:54:55.492Z"
+      }
+    ],
+    "deploy_tx": "0xf0155cd43830f6df30294ec3ddc2f22cf438f2d37e1956fee644de8d879cae9f",
+    "deploy_block": 99509166,
+    "deployed_at": "2026-12-22T19:54:37.510Z",
+    "contract_v2": "0x3bad1bd4461a7b0eb60195a3031322834875c71d",
+    "deploy_v2_tx": "0xbfd60fac71133585b7acd5f3ef54b451be27c43ca345180bfce905f36e6dad93",
+    "deploy_v2_block": 99514267,
+    "deploy_v2_gas_used": 262300,
+    "deployed_v2_at": "2026-12-22T22:02:07.602Z",
+    "anchors_v2": [
+      {
+        "height": 31,
+        "tip": "544ef8bb5671f002e6faba139053b8a454752cf321416b0a7a2fcfe06ff0208e",
+        "merkle_root": "1dba77da38c84544ac9dc118e7403fc75197456e16054a85ad51ad5e6a94f557",
+        "tx": "0xca8a0397b4f1198565c121ecf57c80737faf1705c74fefabb8d9a784984c5a1d",
+        "block": 99514279,
+        "gas_used": 270091,
+        "at": "2026-12-22T22:02:25.698Z"
+      }
+    ]
+  }
+}
