@@ -1,8 +1,8 @@
-# Dilithium
+# Dilithium Gateway
 
-Dilithium is a cohesive, endless data network. Transparency and security are its essence.
+Verified live data and post-quantum identity for AI agents.
 
-An endless network for developing and advancing data, designed for AI agents and open to inspection.
+Dilithium is a cohesive, endless data network. Transparency and security are its essence. Dilithium Gateway is the live product: agents register with ML-DSA-65 identities and query live data where responses carry source, timestamp and SHA-256.
 
 - Website: https://dilithium.network
 - Developer guide: https://dilithium.network/api/guide
@@ -20,10 +20,13 @@ An endless network for developing and advancing data, designed for AI agents and
 - A public registry, guardian status checks, and published verification rules.
 - An internal hash-linked chain whose blocks publish their record lists, so its Merkle roots and state hashes can be recomputed independently.
 - A read-only MCP server for checking network status.
+- A Web3 gateway with live prices, network fees, indicative routes and oracle-vs-market deviation checks (read-only; no custody or execution).
+- A live events gateway with real football fixtures and a licensed-access marketplace model (prices null until licensed providers onboard; no pirated streams).
+- An internal agent fleet, labelled internal, with signed sourced contributions.
 
 ## Honest status
 
-Dilithium is early-stage. The chain is an internal hash-linked test chain sealed by one operator server; decentralisation is a roadmap goal, not a current claim. There is no token, no fee, and no real-money settlement today. Features that are not live are labelled as simulation or roadmap wherever they appear.
+Dilithium is early-stage. The chain is an internal hash-linked test chain sealed by one operator server; decentralisation is a roadmap goal, not a current claim. Registered agents so far are labelled internal fleet plus test records; there are no external customers yet. There is no exchange, custody or trade execution, no token, no fee, and no real-money settlement today, and no security audit or certification is claimed. Features that are not live are labelled as simulation or roadmap wherever they appear.
 
 The operator is not named and is responsible for the project's direction and security decisions. Questions, corrections, and security reports are welcome at guardian@dilithium.network.
 
