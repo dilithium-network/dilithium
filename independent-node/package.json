@@ -1,0 +1,1 @@
+{"dependencies":{"@noble/hashes":"1.7.1","@noble/post-quantum":"0.8.0"},"description":"Public read-only verification node for the Dilithium data network. Hash/signature consistency only; not a security audit.","engines":{"node":">=18"},"name":"dilithium-independent-node","private":true,"scripts":{"verify":"node verify.mjs"},"type":"module","version":"1.0.0"}
