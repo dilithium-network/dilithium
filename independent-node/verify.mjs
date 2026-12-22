@@ -84,7 +84,7 @@ for (const c of items) {
   } catch { /* counted as fail */ }
 }
 check('contribution_signatures', cFull > 0 && cOk === cFull,
-  `${cOk}/${cFull} contribution ML-DSA-65 signatures + SHA-256 recomputed (${items.length} listed)`);
+  `${cOk}/${cFull} signed contribution ML-DSA-65 signatures + SHA-256 recomputed (${items.length} listed; ${items.length - cFull} unsigned legacy/genesis record(s) excluded and NOT verified)`);
 
 // 3. Chain: full height range, linkage, block hashes, Merkle/state/leaves.
 const blocks = (chain.blocks || []).slice().sort((a, b) => a.height - b.height);
