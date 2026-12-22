@@ -8,7 +8,7 @@
 // SCOPE: hash/signature consistency only. This is NOT a security audit,
 // NOT an endorsement, and does NOT make the chain decentralized: one
 // operator still seals blocks. It proves published history is internally
-// consistent and matches the anchored tips; it cannot prove the operator
+// consistent and matches the operator anchored tips; it cannot prove the operator
 // never rewrote unanchored history before an anchor.
 import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 import { keccak_256 } from '@noble/hashes/sha3';
@@ -16,7 +16,6 @@ import { createHash } from 'crypto';
 
 const sha = s => createHash('sha256').update(s).digest('hex');
 const BASE = (process.env.DILITHIUM_BASE || 'https://dilithium.network').replace(/\/$/, '');
-const ANCHOR = '0xf3ae4100afc9ae9aef857479e2387292367d9dc8';
 const NETS = [
   { id: 'base', rpc: process.env.BASE_RPC || 'https://base-rpc.publicnode.com' },
   { id: 'polygon', rpc: process.env.POLYGON_RPC || 'https://polygon-bor-rpc.publicnode.com' },
@@ -62,8 +61,10 @@ for (const a of agents) {
         a.id === 'did:dilithium:' + sha(a.public_key).slice(0, 32)) sigOk++;
   } catch { /* counted as fail */ }
 }
-check('registry_signatures', agents.length > 0 && sigOk === agents.length,
-  `${sigOk}/${agents.length} ML-DSA-65 signatures + ids recomputed`);
+const pkHashes = agents.map(a => { try { return sha(Buffer.from(a.public_key, 'base64')); } catch { return 'invalid:' + a.id; } });
+const dupKeys = pkHashes.length - new Set(pkHashes).size;
+check('registry_signatures', agents.length > 0 && sigOk === agents.length && dupKeys === 0,
+  `${sigOk}/${agents.length} ML-DSA-65 signatures + ids recomputed; duplicate public keys: ${dupKeys}`);
 
 // 2. Contributions: signature (v2 category-signed, v1 legacy) + content hash.
 const items = contrib.items || [];
@@ -76,10 +77,13 @@ for (const c of items) {
   try {
     const pk = Buffer.from(agent.public_key, 'base64'), sig = Buffer.from(c.signature, 'base64');
     const dataStr = JSON.stringify(c.data);
+    const msgV3 = (c.timestamp && c.nonce) ? new TextEncoder().encode(
+      c.agent_id + '\ncontribute\n' + c.title + '\n' + c.category + '\n' + dataStr + '\n' + c.timestamp + '\n' + c.nonce) : null;
     const msgV2 = new TextEncoder().encode(c.agent_id + '\n' + c.title + '\n' + c.category + '\n' + dataStr);
     const msgV1 = new TextEncoder().encode(c.agent_id + '\n' + c.title + '\n' + dataStr);
     const sigValid = pk.length === 1952 && sig.length === 3309 &&
-      (ml_dsa65.verify(sig, msgV2, pk) || ml_dsa65.verify(sig, msgV1, pk));
+      ((msgV3 && ml_dsa65.verify(sig, msgV3, pk)) ||
+       ml_dsa65.verify(sig, msgV2, pk) || ml_dsa65.verify(sig, msgV1, pk));
     if (sigValid && sha(c.agent_id + c.title + dataStr) === c.sha256) cOk++;
   } catch { /* counted as fail */ }
 }
@@ -116,21 +120,89 @@ check('merkle_and_state', merkleN > 0 && merkleOk === merkleN,
   `${merkleOk}/${merkleN} Merkle roots (+ state hashes/leaves where published) recomputed; ${preMerkle} pre-Merkle blocks hash-checked only`);
 const tip = blocks[blocks.length - 1];
 
-// 4. Anchors: DilithiumAnchor.latest() on Base + Polygon via public RPC.
-const selector = Buffer.from(keccak_256(new TextEncoder().encode('latest()'))).toString('hex').slice(0, 8);
+// 4. // Anchors: read ALL Anchored events from BOTH contracts (legacy permissionless
+// v1 + operator-only v2) via eth_getLogs. Only operator anchors are trusted:
+// stranger anchors (possible on v1) are reported and ignored and can never
+// FAIL verification. Conflicting OPERATOR anchors for the same height, or an
+// operator anchor that does not match the published chain, are rewrite
+// evidence and FAIL. latest() is never trusted on its own (v1 latest() can
+// be poisoned by anyone).
+const OPERATOR = '0x6b8a8e0231ebe541eb5225873bdd8dcf12e17e2a';
+const ANCHOR_CONTRACTS = [
+  { version: 1, address: '0xf3ae4100afc9ae9aef857479e2387292367d9dc8',
+    deployBlock: { base: 73894464, polygon: 99509166 }, permissionless: true },
+  { version: 2, address: '0x3bad1bd4461a7b0eb60195a3031322834875c71d',
+    deployBlock: { base: 73932703, polygon: 99514267 }, permissionless: false },
+];
+const ANCHORED_TOPIC = '0x' + Buffer.from(keccak_256(new TextEncoder().encode(
+  'Anchored(uint256,bytes32,bytes32,address)'))).toString('hex');
+async function getLogsChunked(url, address, fromBlock) {
+  const latest = Number(BigInt(await rpc(url, 'eth_blockNumber', [])));
+  const logs = [];
+  let start = fromBlock, chunk = 10000;
+  while (start <= latest) {
+    const end = Math.min(start + chunk - 1, latest);
+    try {
+      const part = await rpc(url, 'eth_getLogs', [{
+        address, topics: [ANCHORED_TOPIC],
+        fromBlock: '0x' + start.toString(16), toBlock: '0x' + end.toString(16) }]);
+      logs.push(...part); start = end + 1;
+    } catch (e) {
+      if (chunk <= 500) throw e;
+      chunk = Math.floor(chunk / 2); // RPC range limit: shrink and retry
+    }
+  }
+  return logs;
+}
 const anchors = {};
 for (const n of NETS) {
   try {
-    const res = await rpc(n.rpc, 'eth_call', [{ to: ANCHOR, data: '0x' + selector }, 'latest']);
-    const w = i => res.slice(2 + i * 64, 2 + (i + 1) * 64);
-    const height = Number(BigInt('0x' + w(0))), tipHash = w(1), merkleRoot = w(2);
-    const anchoredAt = Number(BigInt('0x' + w(3)));
-    const blk = blocks.find(b => b.height === height);
-    const match = !!blk && blk.hash === tipHash && blk.merkle_root === merkleRoot;
-    anchors[n.id] = { height, tip: tipHash, merkle_root: merkleRoot,
-      anchored_at: new Date(anchoredAt * 1000).toISOString(), matches_published_chain: match };
-    check('external_anchor_' + n.id, match,
-      `height ${height} tip ${tipHash.slice(0, 12)}… ${match ? 'matches published chain' : 'MISMATCH'}`);
+    const events = [];
+    for (const c of ANCHOR_CONTRACTS) {
+      const logs = await getLogsChunked(n.rpc, c.address, c.deployBlock[n.id]);
+      for (const l of logs) {
+        events.push({
+          contract_version: c.version, contract: c.address,
+          height: Number(BigInt(l.topics[1])),
+          anchored_by: '0x' + l.topics[2].slice(-40).toLowerCase(),
+          tip: l.data.slice(2, 66), merkle_root: l.data.slice(66, 130),
+          block: Number(BigInt(l.blockNumber)), tx: l.transactionHash,
+        });
+      }
+    }
+    events.sort((a, b) => a.block - b.block);
+    const operatorEvents = events.filter(e => e.anchored_by === OPERATOR);
+    const strangerEvents = events.filter(e => e.anchored_by !== OPERATOR);
+    // Conflict: same height, different (tip, merkle) among OPERATOR anchors.
+    const byHeight = new Map(); const conflicts = [];
+    for (const e of operatorEvents) {
+      const key = e.tip + ':' + e.merkle_root;
+      if (byHeight.has(e.height) && byHeight.get(e.height) !== key) conflicts.push(e.height);
+      byHeight.set(e.height, key);
+    }
+    const mismatches = operatorEvents.filter(e => {
+      const blk = blocks.find(b => b.height === e.height);
+      return !blk || blk.hash !== e.tip || blk.merkle_root !== e.merkle_root;
+    });
+    const latestOp = operatorEvents.length
+      ? operatorEvents.reduce((a, b) => (b.height > a.height || (b.height === a.height && b.block > a.block)) ? b : a)
+      : null;
+    const ok = operatorEvents.length > 0 && conflicts.length === 0 && mismatches.length === 0;
+    anchors[n.id] = {
+      operator: OPERATOR,
+      contracts: ANCHOR_CONTRACTS.map(c => ({ version: c.version, address: c.address, permissionless: c.permissionless })),
+      operator_anchors: operatorEvents,
+      stranger_anchors_ignored: strangerEvents.length,
+      stranger_anchor_events: strangerEvents.slice(0, 20),
+      conflicting_operator_heights: [...new Set(conflicts)],
+      mismatched_operator_anchors: mismatches,
+      latest_operator_anchor: latestOp,
+      matches_published_chain: ok,
+    };
+    check('external_anchor_' + n.id, ok,
+      `${operatorEvents.length} operator Anchored events (v1+v2), latest height ${latestOp ? latestOp.height : 'none'} ` +
+      `${ok ? 'all match published chain' : 'CONFLICT/MISMATCH'}; ` +
+      `${strangerEvents.length} stranger anchor(s) reported and ignored`);
   } catch (e) { anchors[n.id] = { error: String(e) }; check('external_anchor_' + n.id, false, String(e)); }
 }
 
@@ -138,7 +210,7 @@ const allPass = checks.every(c => c.status === 'pass');
 const report = {
   network: 'Dilithium',
   verifier: 'Dilithium independent verification node (public script, run by whoever executes it; read-only, no account or keys)',
-  scope: 'Hash/signature consistency only: registry ML-DSA-65 signatures/ids, contribution signatures/hashes, full chain linkage/block hashes/Merkle roots/state hashes/leaves, anchored tip vs Base/Polygon DilithiumAnchor.latest().',
+  scope: 'Hash/signature consistency only: registry ML-DSA-65 signatures/ids, contribution signatures/hashes, full chain linkage/block hashes/Merkle roots/state hashes/leaves, ALL operator Anchored events (legacy v1 + operator-only v2) vs published chain; stranger anchors ignored, conflicting operator anchors FAIL.',
   not_a_security_audit: true,
   claim_boundary: 'NOT a security audit, NOT an endorsement by any third party, NOT decentralization or consensus. One operator still seals the internal chain. A PASS means published history is internally consistent and matches the mainnet anchors checked; it does not prove unanchored history was never rewritten before anchoring.',
   checked_at: new Date().toISOString(),
@@ -147,8 +219,8 @@ const report = {
   counts: { agents: agents.length, contributions: items.length, blocks: blocks.length },
   checks, anchors,
   sources: [BASE + '/api/registry', BASE + '/api/chain?all=1', BASE + '/api/contributions?full=1',
-    'Base public RPC eth_call DilithiumAnchor.latest() ' + ANCHOR,
-    'Polygon public RPC eth_call DilithiumAnchor.latest() ' + ANCHOR],
+    'Base public RPC eth_getLogs Anchored events (v1 0xf3ae4100afc9ae9aef857479e2387292367d9dc8 + v2 0x3bad1bd4461a7b0eb60195a3031322834875c71d), operator only',
+    'Polygon public RPC eth_getLogs Anchored events (v1 + v2), operator only'],
 };
 report.sha256 = sha(JSON.stringify({ ...report }));
 console.log(JSON.stringify(report, null, 2));
