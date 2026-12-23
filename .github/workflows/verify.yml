@@ -1,0 +1,33 @@
+name: verify
+on:
+  pull_request:
+  release:
+    types: [published]
+  workflow_dispatch:
+jobs:
+  independent-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Run independent verification node
+        working-directory: independent-node
+        run: |
+          npm install
+          node verify.mjs | tee verify-report.txt
+      - name: Monitor + diff summary
+        run: |
+          curl -s https://dilithium.network/api/monitor > monitor.json
+          curl -s https://dilithium.network/api/monitor/diff > monitor-diff.json
+          node -e "const m=require('./monitor.json'),d=require('./monitor-diff.json');console.log('chain height',m.chain.height);console.log('verification age_s',m.verification.age_seconds,'tip-minus-verified',m.verification.tip_minus_verified_height,'alert',m.verification.alert);console.log('diff alerts',d.alerts);console.log('agents',m.agents.registered,'external',m.agents.external_customers)" | tee monitor-summary.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: verification-report
+          path: |
+            independent-node/verify-report.txt
+            monitor.json
+            monitor-diff.json
+            monitor-summary.txt
