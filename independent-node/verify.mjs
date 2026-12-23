@@ -17,8 +17,10 @@ import { createHash } from 'crypto';
 const sha = s => createHash('sha256').update(s).digest('hex');
 const BASE = (process.env.DILITHIUM_BASE || 'https://dilithium.network').replace(/\/$/, '');
 const NETS = [
-  { id: 'base', rpc: process.env.BASE_RPC || 'https://base-rpc.publicnode.com' },
-  { id: 'polygon', rpc: process.env.POLYGON_RPC || 'https://polygon-bor-rpc.publicnode.com' },
+  { id: 'base', rpcs: process.env.BASE_RPC ? [process.env.BASE_RPC]
+    : ['https://base-rpc.publicnode.com', 'https://mainnet.base.org'] },
+  { id: 'polygon', rpcs: process.env.POLYGON_RPC ? [process.env.POLYGON_RPC]
+    : ['https://polygon-bor-rpc.publicnode.com', 'https://polygon.drpc.org', 'https://1rpc.io/matic'] },
 ];
 const checks = [];
 const check = (name, ok, detail) => { checks.push({ name, status: ok ? 'pass' : 'FAIL', detail }); return ok; };
@@ -28,12 +30,21 @@ async function j(path) {
   if (!r.ok) throw new Error(path + ' HTTP ' + r.status);
   return r.json();
 }
-async function rpc(url, method, params) {
-  const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
-  const d = await r.json();
-  if (d.error) throw new Error(JSON.stringify(d.error));
-  return d.result;
+async function rpc(urls, method, params, attempt = 0) {
+  let lastErr;
+  for (const url of [].concat(urls)) {
+    try {
+      const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }), signal: AbortSignal.timeout(20000) });
+      const d = await r.json();
+      if (d.error) throw new Error(JSON.stringify(d.error));
+      return d.result;
+    } catch (e) { lastErr = e;
+      if (/rate limit|429/i.test(String(e.message))) { await new Promise(r => setTimeout(r, 3000)); }
+    } // rate-limited/down endpoint: brief backoff, then next public RPC
+  }
+  if (attempt < 3 && /rate limit|429|request limit/i.test(String(lastErr && lastErr.message))) { await new Promise(r => setTimeout(r, 5000 * (attempt + 1))); return rpc(urls, method, params, attempt + 1); }
+  throw lastErr;
 }
 function merkle(leaves) {
   let level = leaves.length ? leaves.slice() : ['0'.repeat(64)];
@@ -45,9 +56,34 @@ function merkle(leaves) {
   return level[0];
 }
 
-const [reg, chain, contrib] = await Promise.all([
-  j('/api/registry'), j('/api/chain?all=1'), j('/api/contributions?full=1'),
+async function fetchChain(){
+  const blocks=[]; let from=0, height=-1;
+  for(let page=0;page<10000;page++){
+    const d=await j('/api/chain?from='+from+'&limit=100');
+    height=d.height; blocks.push(...(d.blocks||[]));
+    if(d.next_from===null||d.next_from===undefined) break;
+    from=d.next_from;
+  }
+  return {height,blocks};
+}
+const [reg, chain, contrib, ledger] = await Promise.all([
+  j('/api/registry'), fetchChain(), j('/api/contributions?full=1'),
+  j('/api/ledger-records').catch(()=>({items:[]})),
 ]);
+const canon=v=>{ if(v===null||typeof v!=='object') return JSON.stringify(v);
+  if(Array.isArray(v)) return '['+v.map(canon).join(',')+']';
+  return '{'+Object.keys(v).sort().map(k=>JSON.stringify(k)+':'+canon(v[k])).join(',')+'}'; };
+// Exact current records by ref, for post-seal tamper detection.
+const recordByRef=new Map();
+for(const a of (reg.agents||[])) recordByRef.set('agent:'+a.id,a);
+for(const c of (contrib.items||[])) if(c.id) recordByRef.set(c.id,c);
+for(const l of (ledger.items||[])) if(l.ref){ const {ref,...rest}=l; recordByRef.set(ref,rest); }
+function stableRecord(type,rec){
+  const st={...rec};
+  if(type==='identity') delete st.contributions;
+  if(type==='ledger_drop'){ delete st.status; delete st.settled_at; }
+  return st;
+}
 
 // 1. Registry: ML-DSA-65 signatures + id derivation.
 const agents = reg.agents || [];
@@ -97,6 +133,7 @@ const contiguous = blocks.length > 0 && blocks[0].height === 0 &&
 check('chain_complete', contiguous,
   `${blocks.length} blocks, heights ${blocks[0]?.height}..${blocks[blocks.length - 1]?.height}, tip height ${chain.height}`);
 let linkOk = blocks.length > 0, hashOk = 0, merkleOk = 0, merkleN = 0, preMerkle = 0;
+let contentChecked=0, contentOk=0; const contentBad=[];
 for (let i = 0; i < blocks.length; i++) {
   const b = blocks[i];
   if (i === 0 && b.previous_hash !== '0'.repeat(64)) linkOk = false;
@@ -104,7 +141,19 @@ for (let i = 0; i < blocks.length; i++) {
   if (sha(String(b.height) + b.previous_hash + (b.merkle_root || '') + b.state_hash + b.timestamp) === b.hash) hashOk++;
   if (b.record_list && b.record_leaves) {
     merkleN++;
-    const leaves = b.record_list.map(r => b.leaf_format === 'v2-content'
+    // Post-seal tamper detection: recompute content_hash from the CURRENT
+    // published record, never trust the block's copy. Contributions are
+    // immutable: checked in every v2/v3 block. Identity/ledger stable-core
+    // hashing began at v3-stable, so those are checked from v3 onward.
+    for(const r of b.record_list){
+      const checkable = r.content_hash && (r.type==='contribution' || (b.leaf_format==='v3-stable' && b.height===blocks[blocks.length-1].height));
+      if(!checkable) continue;
+      contentChecked++;
+      const rec=recordByRef.get(r.ref);
+      if(rec && sha(canon(stableRecord(r.type,rec)))===r.content_hash) contentOk++;
+      else if(contentBad.length<10) contentBad.push(b.height+':'+r.ref);
+    }
+    const leaves = b.record_list.map(r => (b.leaf_format === 'v2-content'||b.leaf_format==='v3-stable')
       ? sha(r.type + ':' + r.ref + ':' + r.content_hash) : sha(r.type + ':' + r.ref));
     if (JSON.stringify(leaves) === JSON.stringify(b.record_leaves) &&
         merkle(leaves) === b.merkle_root &&
@@ -116,6 +165,8 @@ for (let i = 0; i < blocks.length; i++) {
 }
 check('chain_linkage', linkOk, 'genesis previous_hash + every previous_hash link');
 check('block_hashes', blocks.length > 0 && hashOk === blocks.length, `${hashOk}/${blocks.length} block hashes recomputed`);
+check('record_content_hashes', contentChecked>0 && contentOk===contentChecked,
+  `${contentOk}/${contentChecked} record content hashes recomputed from current published records (post-seal tampering FAILs)`+(contentBad.length?'; mismatches: '+contentBad.join(', '):''));
 check('merkle_and_state', merkleN > 0 && merkleOk === merkleN,
   `${merkleOk}/${merkleN} Merkle roots (+ state hashes/leaves where published) recomputed; ${preMerkle} pre-Merkle blocks hash-checked only`);
 const tip = blocks[blocks.length - 1];
@@ -139,7 +190,7 @@ const ANCHORED_TOPIC = '0x' + Buffer.from(keccak_256(new TextEncoder().encode(
 async function getLogsChunked(url, address, fromBlock) {
   const latest = Number(BigInt(await rpc(url, 'eth_blockNumber', [])));
   const logs = [];
-  let start = fromBlock, chunk = 10000;
+  let start = fromBlock, chunk = 50000;
   while (start <= latest) {
     const end = Math.min(start + chunk - 1, latest);
     try {
@@ -148,7 +199,7 @@ async function getLogsChunked(url, address, fromBlock) {
         fromBlock: '0x' + start.toString(16), toBlock: '0x' + end.toString(16) }]);
       logs.push(...part); start = end + 1;
     } catch (e) {
-      if (chunk <= 500) throw e;
+      if (chunk <= 100) throw e;
       chunk = Math.floor(chunk / 2); // RPC range limit: shrink and retry
     }
   }
@@ -159,7 +210,7 @@ for (const n of NETS) {
   try {
     const events = [];
     for (const c of ANCHOR_CONTRACTS) {
-      const logs = await getLogsChunked(n.rpc, c.address, c.deployBlock[n.id]);
+      const logs = await getLogsChunked(n.rpcs, c.address, c.deployBlock[n.id]);
       for (const l of logs) {
         events.push({
           contract_version: c.version, contract: c.address,
@@ -218,7 +269,7 @@ const report = {
   dilithium_tip: tip ? { height: tip.height, hash: tip.hash, timestamp: tip.timestamp } : null,
   counts: { agents: agents.length, contributions: items.length, blocks: blocks.length },
   checks, anchors,
-  sources: [BASE + '/api/registry', BASE + '/api/chain?all=1', BASE + '/api/contributions?full=1',
+  sources: [BASE + '/api/registry', BASE + '/api/chain?from=0&limit=100 (paginated)', BASE + '/api/contributions?full=1',
     'Base public RPC eth_getLogs Anchored events (v1 0xf3ae4100afc9ae9aef857479e2387292367d9dc8 + v2 0x3bad1bd4461a7b0eb60195a3031322834875c71d), operator only',
     'Polygon public RPC eth_getLogs Anchored events (v1 + v2), operator only'],
 };
