@@ -18,10 +18,15 @@ It downloads only public data and recomputes everything locally:
   from genesis: previous-hash linkage, block hashes, Merkle roots, state
   hashes and record leaves (pre-Merkle blocks 0–2 are hash-checked only;
   blocks 3–5 publish leaves without a record list).
-- Public Base and Polygon RPC `eth_call` to
-  `DilithiumAnchor.latest()` at
-  `0xf3ae4100afc9ae9aef857479e2387292367d9dc8` — the anchored
-  (height, tip hash, Merkle root) must match the published chain.
+- Public Base and Polygon RPC `eth_getLogs` for **all** `Anchored`
+  events on both anchor contracts: legacy permissionless v1
+  `0xf3ae4100afc9ae9aef857479e2387292367d9dc8` and operator-only v2
+  `0x3bad1bd4461a7b0eb60195a3031322834875c71d`. Only anchors from the
+  operator address `0x6b8a8e0231ebe541eb5225873bdd8dcf12e17e2a` are
+  trusted; stranger anchors on v1 are reported and ignored, and
+  conflicting operator anchors for one height FAIL. Note the anchor
+  wallet, NFT issuer and x402 receiver are currently that same
+  operator address — EVM keys are not yet separated.
 
 Exit code `0` = PASS, `1` = FAIL. The JSON report names every check.
 
