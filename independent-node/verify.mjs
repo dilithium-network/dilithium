@@ -313,6 +313,7 @@ for (const n of NETS) {
   } catch (e) { anchors[n.id] = { error: String(e) }; check('external_anchor_' + n.id, false, String(e)); }
 }
 
+check('ci_probe_deliberate_failure', false, 'deliberate probe: a correct CI setup MUST fail this job');
 const allPass = checks.every(c => c.status === 'pass');
 const report = {
   network: 'Dilithium',
