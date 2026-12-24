@@ -139,6 +139,16 @@ check('chain_complete', contiguous,
   `${blocks.length} blocks, heights ${blocks[0]?.height}..${blocks[blocks.length - 1]?.height}, tip height ${chain.height}`);
 let linkOk = blocks.length > 0, hashOk = 0, merkleOk = 0, merkleN = 0, preMerkle = 0;
 let contentChecked=0, contentOk=0; const contentBad=[];
+// Coverage accounting (added 2026-12-24, Claude audit): every hashed entry
+// that is NOT recomputed is counted and disclosed in the check detail, so
+// the headline number can never imply more coverage than exists.
+const skipped={entries:0,byClass:{},legacyRefs:new Set()};
+const skip=(r)=>{ skipped.entries++;
+  const cls = r.type==='doc_trust' ? 'legacy mutable doc-trust/sanctions refs (pre-epoch era)'
+    : (r.type==='identity'||r.type==='ledger_drop') ? 'mutable identity/ledger entries outside the tip block'
+    : 'other';
+  skipped.byClass[cls]=(skipped.byClass[cls]||0)+1;
+  if(cls.startsWith('legacy')) skipped.legacyRefs.add(r.ref); };
 for (let i = 0; i < blocks.length; i++) {
   const b = blocks[i];
   if (i === 0 && b.previous_hash !== '0'.repeat(64)) linkOk = false;
@@ -147,12 +157,18 @@ for (let i = 0; i < blocks.length; i++) {
   if (b.record_list && b.record_leaves) {
     merkleN++;
     // Post-seal tamper detection: recompute content_hash from the CURRENT
-    // published record, never trust the block's copy. Contributions are
-    // immutable: checked in every v2/v3 block. Identity/ledger stable-core
-    // hashing began at v3-stable, so those are checked from v3 onward.
+    // published record, never trust the block's copy. Immutable record
+    // types (contributions, receipts, doc-trust EPOCH records) are checked
+    // in EVERY block that seals them. Mutable types (identity, ledger) are
+    // checked at the tip block, the only place their current state can be
+    // recomputed. Legacy doc_trust entries whose ref is a mutable working
+    // record or sanctions cache (sealed in blocks 59-66, before the epoch
+    // design) have no immutable published source and are disclosed below.
     for(const r of b.record_list){
-      const checkable = r.content_hash && (r.type==='contribution' || (b.leaf_format==='v3-stable' && b.height===blocks[blocks.length-1].height));
-      if(!checkable) continue;
+      const immutable = r.type==='contribution' || r.type==='receipt' ||
+        (r.type==='doc_trust' && typeof r.ref==='string' && r.ref.startsWith('doctrust-epoch:'));
+      const checkable = r.content_hash && (immutable || (b.leaf_format==='v3-stable' && b.height===blocks[blocks.length-1].height));
+      if(!checkable){ if(r.content_hash) skip(r); continue; }
       contentChecked++;
       const rec=recordByRef.get(r.ref);
       if(rec && sha(canon(stableRecord(r.type,rec)))===r.content_hash) contentOk++;
@@ -171,7 +187,11 @@ for (let i = 0; i < blocks.length; i++) {
 check('chain_linkage', linkOk, 'genesis previous_hash + every previous_hash link');
 check('block_hashes', blocks.length > 0 && hashOk === blocks.length, `${hashOk}/${blocks.length} block hashes recomputed`);
 check('record_content_hashes', contentChecked>0 && contentOk===contentChecked,
-  `${contentOk}/${contentChecked} record content hashes recomputed from current published records (post-seal tampering FAILs)`+(contentBad.length?'; mismatches: '+contentBad.join(', '):''));
+  `${contentOk}/${contentChecked} record content hashes recomputed from current published records (post-seal tampering FAILs)`+(contentBad.length?'; mismatches: '+contentBad.join(', '):'')+
+  `; NOT recomputed (disclosed, not silently skipped): ${skipped.entries} hashed entries — `+
+  Object.entries(skipped.byClass).map(([k,v])=>`${v} ${k}`).join('; ')+
+  (skipped.legacyRefs.size?`; legacy refs: ${[...skipped.legacyRefs].join(', ')} (each document's immutable doctrust-epoch record IS sealed and recomputed above; the legacy entries themselves are unverifiable by design)`:'')+
+  '; every unique immutable record (contribution, receipt, doc-trust epoch) is recomputed at minimum via the tip block, which lists all of them');
 check('merkle_and_state', merkleN > 0 && merkleOk === merkleN,
   `${merkleOk}/${merkleN} Merkle roots (+ state hashes/leaves where published) recomputed; ${preMerkle} pre-Merkle blocks hash-checked only`);
 const tip = blocks[blocks.length - 1];
@@ -324,6 +344,10 @@ const report = {
   result: allPass ? 'PASS' : 'FAIL',
   dilithium_tip: tip ? { height: tip.height, hash: tip.hash, timestamp: tip.timestamp } : null,
   counts: { agents: agents.length, contributions: items.length, blocks: blocks.length },
+  content_coverage: { recomputed: contentOk, checked_entries: contentChecked,
+    not_recomputed_entries: skipped.entries,
+    not_recomputed_by_class: skipped.byClass,
+    legacy_unverifiable_refs: [...skipped.legacyRefs] },
   checks, anchors,
   sources: [BASE + '/api/registry', BASE + '/api/chain?from=0&limit=100 (paginated)', BASE + '/api/contributions?full=1',
     'Base public RPC eth_getLogs Anchored events (v1 0xf3ae4100afc9ae9aef857479e2387292367d9dc8 + v2 0x3bad1bd4461a7b0eb60195a3031322834875c71d + v3 0x8fe86923cf9c6ae22828bace8cb9b4f61b690469), trusted signers only (v1/v2: legacy operator; v3: operator set from its own logs)',
