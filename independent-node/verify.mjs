@@ -66,9 +66,10 @@ async function fetchChain(){
   }
   return {height,blocks};
 }
-const [reg, chain, contrib, ledger] = await Promise.all([
+const [reg, chain, contrib, ledger, sealed] = await Promise.all([
   j('/api/registry'), fetchChain(), j('/api/contributions?full=1'),
   j('/api/ledger-records').catch(()=>({items:[]})),
+  j('/api/sealed-records').catch(()=>({items:[]})),
 ]);
 const canon=v=>{ if(v===null||typeof v!=='object') return JSON.stringify(v);
   if(Array.isArray(v)) return '['+v.map(canon).join(',')+']';
@@ -78,6 +79,10 @@ const recordByRef=new Map();
 for(const a of (reg.agents||[])) recordByRef.set('agent:'+a.id,a);
 for(const c of (contrib.items||[])) if(c.id) recordByRef.set(c.id,c);
 for(const l of (ledger.items||[])) if(l.ref){ const {ref,...rest}=l; recordByRef.set(ref,rest); }
+// Receipts and doc-trust records are published verbatim at /api/sealed-records
+// (added 2026-12-24: without a published source, every receipt/doc-trust
+// record in the tip block failed this recompute check deterministically).
+for(const s of (sealed.items||[])) if(s.ref && s.record) recordByRef.set(s.ref, s.record);
 function stableRecord(type,rec){
   const st={...rec};
   if(type==='identity') delete st.contributions;
@@ -178,25 +183,39 @@ const tip = blocks[blocks.length - 1];
 // operator anchor that does not match the published chain, are rewrite
 // evidence and FAIL. latest() is never trusted on its own (v1 latest() can
 // be poisoned by anyone).
-const OPERATOR = '0x6b8a8e0231ebe541eb5225873bdd8dcf12e17e2a';
+// Per-contract trust (key-separation migration, 2026-12-24): v1 and v2 keep
+// trusting ONLY the legacy operator address. AnchorV3 trusts the operator set
+// reconstructed from its own OperatorUpdated / OperatorTransferred logs,
+// replayed in (block, logIndex) order: an Anchored event is trusted iff its
+// anchored_by was authorized at that point in the replay. The conflict rule
+// stays global across all trusted contracts and versions.
+const LEGACY_OPERATOR = '0x6b8a8e0231ebe541eb5225873bdd8dcf12e17e2a';
+const ANCHOR_OPERATOR = '0x0bb26a33f47f801c7051b1852f72758610676bbf';
 const ANCHOR_CONTRACTS = [
   { version: 1, address: '0xf3ae4100afc9ae9aef857479e2387292367d9dc8',
-    deployBlock: { base: 73894464, polygon: 99509166 }, permissionless: true },
+    deployBlock: { base: 73894464, polygon: 99509166 }, permissionless: true, trust: 'fixed-legacy' },
   { version: 2, address: '0x3bad1bd4461a7b0eb60195a3031322834875c71d',
-    deployBlock: { base: 73932703, polygon: 99514267 }, permissionless: false },
+    deployBlock: { base: 73932703, polygon: 99514267 }, permissionless: false, trust: 'fixed-legacy' },
+  { version: 3, addresses: { base: '0x8fe86923cf9c6ae22828bace8cb9b4f61b690469',
+      polygon: '0xec0a2c45f8c4cb6c7a4d593aa118d2d2141197b1' },
+    deployBlock: { base: 74499404, polygon: 99589856 }, permissionless: false,
+    trust: 'dynamic-logs', initialOperator: ANCHOR_OPERATOR },
 ];
-const ANCHORED_TOPIC = '0x' + Buffer.from(keccak_256(new TextEncoder().encode(
-  'Anchored(uint256,bytes32,bytes32,address)'))).toString('hex');
-async function getLogsChunked(url, address, fromBlock) {
+const topicOf = sig => '0x' + Buffer.from(keccak_256(new TextEncoder().encode(sig))).toString('hex');
+const ANCHORED_TOPIC = topicOf('Anchored(uint256,bytes32,bytes32,address)');
+const OP_UPDATED_TOPIC = topicOf('OperatorUpdated(address,bool)');
+const OP_TRANSFERRED_TOPIC = topicOf('OperatorTransferred(address,address)');
+async function getLogsChunked(url, address, fromBlock, topic = ANCHORED_TOPIC) {
   const latest = Number(BigInt(await rpc(url, 'eth_blockNumber', [])));
   const logs = [];
   let start = fromBlock, chunk = 50000;
   while (start <= latest) {
     const end = Math.min(start + chunk - 1, latest);
     try {
-      const part = await rpc(url, 'eth_getLogs', [{
-        address, topics: [ANCHORED_TOPIC],
-        fromBlock: '0x' + start.toString(16), toBlock: '0x' + end.toString(16) }]);
+      const filter = { address,
+        fromBlock: '0x' + start.toString(16), toBlock: '0x' + end.toString(16) };
+      if (topic) filter.topics = [topic];
+      const part = await rpc(url, 'eth_getLogs', [filter]);
       logs.push(...part); start = end + 1;
     } catch (e) {
       if (chunk <= 100) throw e;
@@ -210,20 +229,54 @@ for (const n of NETS) {
   try {
     const events = [];
     for (const c of ANCHOR_CONTRACTS) {
-      const logs = await getLogsChunked(n.rpcs, c.address, c.deployBlock[n.id]);
+      const caddr = c.addresses ? c.addresses[n.id] : c.address;
+      if (c.trust === 'dynamic-logs') {
+        // Replay ALL logs of the v3 contract in (block, logIndex) order,
+        // maintaining the authorized-operator set from its own role events.
+        const logs = await getLogsChunked(n.rpcs, caddr, c.deployBlock[n.id], null);
+        const items = [];
+        for (const l of logs) {
+          const t0 = l.topics[0], block = Number(BigInt(l.blockNumber)),
+            logIndex = Number(BigInt(l.logIndex));
+          if (t0 === ANCHORED_TOPIC) items.push({ kind: 'anchor', block, logIndex, l });
+          else if (t0 === OP_UPDATED_TOPIC) items.push({ kind: 'op', block, logIndex,
+            account: '0x' + l.topics[1].slice(-40).toLowerCase(),
+            authorized: BigInt(l.data) !== 0n });
+          else if (t0 === OP_TRANSFERRED_TOPIC) items.push({ kind: 'transfer', block, logIndex,
+            to: '0x' + l.topics[2].slice(-40).toLowerCase() });
+        }
+        items.sort((a, b) => a.block - b.block || a.logIndex - b.logIndex);
+        const authorized = new Set();
+        for (const it of items) {
+          if (it.kind === 'op') { it.authorized ? authorized.add(it.account) : authorized.delete(it.account); continue; }
+          if (it.kind === 'transfer') { authorized.add(it.to); continue; }
+          const l = it.l;
+          const by = '0x' + l.topics[2].slice(-40).toLowerCase();
+          events.push({
+            contract_version: c.version, contract: caddr,
+            height: Number(BigInt(l.topics[1])), anchored_by: by,
+            tip: l.data.slice(2, 66), merkle_root: l.data.slice(66, 130),
+            block: it.block, tx: l.transactionHash, trusted: authorized.has(by),
+          });
+        }
+        continue;
+      }
+      const logs = await getLogsChunked(n.rpcs, caddr, c.deployBlock[n.id]);
       for (const l of logs) {
+        const by = '0x' + l.topics[2].slice(-40).toLowerCase();
         events.push({
-          contract_version: c.version, contract: c.address,
-          height: Number(BigInt(l.topics[1])),
-          anchored_by: '0x' + l.topics[2].slice(-40).toLowerCase(),
+          contract_version: c.version, contract: caddr,
+          height: Number(BigInt(l.topics[1])), anchored_by: by,
           tip: l.data.slice(2, 66), merkle_root: l.data.slice(66, 130),
           block: Number(BigInt(l.blockNumber)), tx: l.transactionHash,
+          trusted: by === LEGACY_OPERATOR,
         });
       }
     }
     events.sort((a, b) => a.block - b.block);
-    const operatorEvents = events.filter(e => e.anchored_by === OPERATOR);
-    const strangerEvents = events.filter(e => e.anchored_by !== OPERATOR);
+    const operatorEvents = events.filter(e => e.trusted);
+    const strangerEvents = events.filter(e => !e.trusted);
+    for (const e of events) delete e.trusted;
     // Conflict: same height, different (tip, merkle) among OPERATOR anchors.
     const byHeight = new Map(); const conflicts = [];
     for (const e of operatorEvents) {
@@ -240,8 +293,11 @@ for (const n of NETS) {
       : null;
     const ok = operatorEvents.length > 0 && conflicts.length === 0 && mismatches.length === 0;
     anchors[n.id] = {
-      operator: OPERATOR,
-      contracts: ANCHOR_CONTRACTS.map(c => ({ version: c.version, address: c.address, permissionless: c.permissionless })),
+      operator: LEGACY_OPERATOR,
+      anchor_operator_v3: ANCHOR_OPERATOR,
+      contracts: ANCHOR_CONTRACTS.map(c => ({ version: c.version,
+        address: c.addresses ? c.addresses[n.id] : c.address,
+        permissionless: c.permissionless, trust: c.trust })),
       operator_anchors: operatorEvents,
       stranger_anchors_ignored: strangerEvents.length,
       stranger_anchor_events: strangerEvents.slice(0, 20),
@@ -251,7 +307,7 @@ for (const n of NETS) {
       matches_published_chain: ok,
     };
     check('external_anchor_' + n.id, ok,
-      `${operatorEvents.length} operator Anchored events (v1+v2), latest height ${latestOp ? latestOp.height : 'none'} ` +
+      `${operatorEvents.length} trusted Anchored events (v1+v2+v3), latest height ${latestOp ? latestOp.height : 'none'} ` +
       `${ok ? 'all match published chain' : 'CONFLICT/MISMATCH'}; ` +
       `${strangerEvents.length} stranger anchor(s) reported and ignored`);
   } catch (e) { anchors[n.id] = { error: String(e) }; check('external_anchor_' + n.id, false, String(e)); }
@@ -261,7 +317,7 @@ const allPass = checks.every(c => c.status === 'pass');
 const report = {
   network: 'Dilithium',
   verifier: 'Dilithium independent verification node (public script, run by whoever executes it; read-only, no account or keys)',
-  scope: 'Hash/signature consistency only: registry ML-DSA-65 signatures/ids, contribution signatures/hashes, full chain linkage/block hashes/Merkle roots/state hashes/leaves, ALL operator Anchored events (legacy v1 + operator-only v2) vs published chain; stranger anchors ignored, conflicting operator anchors FAIL.',
+  scope: 'Hash/signature consistency only: registry ML-DSA-65 signatures/ids, contribution signatures/hashes, full chain linkage/block hashes/Merkle roots/state hashes/leaves, ALL trusted Anchored events (legacy v1 + operator-only v2 + key-separated v3, per-contract trust) vs published chain; stranger anchors ignored, conflicting operator anchors FAIL.',
   not_a_security_audit: true,
   claim_boundary: 'NOT a security audit, NOT an endorsement by any third party, NOT decentralization or consensus. One operator still seals the internal chain. A PASS means published history is internally consistent and matches the mainnet anchors checked; it does not prove unanchored history was never rewritten before anchoring.',
   checked_at: new Date().toISOString(),
@@ -270,8 +326,8 @@ const report = {
   counts: { agents: agents.length, contributions: items.length, blocks: blocks.length },
   checks, anchors,
   sources: [BASE + '/api/registry', BASE + '/api/chain?from=0&limit=100 (paginated)', BASE + '/api/contributions?full=1',
-    'Base public RPC eth_getLogs Anchored events (v1 0xf3ae4100afc9ae9aef857479e2387292367d9dc8 + v2 0x3bad1bd4461a7b0eb60195a3031322834875c71d), operator only',
-    'Polygon public RPC eth_getLogs Anchored events (v1 + v2), operator only'],
+    'Base public RPC eth_getLogs Anchored events (v1 0xf3ae4100afc9ae9aef857479e2387292367d9dc8 + v2 0x3bad1bd4461a7b0eb60195a3031322834875c71d + v3 0x8fe86923cf9c6ae22828bace8cb9b4f61b690469), trusted signers only (v1/v2: legacy operator; v3: operator set from its own logs)',
+    'Polygon public RPC eth_getLogs Anchored events (v1 + v2 + v3 0xec0a2c45f8c4cb6c7a4d593aa118d2d2141197b1), trusted signers only (v1/v2: legacy operator; v3: operator set from its own logs)'],
 };
 report.sha256 = sha(JSON.stringify({ ...report }));
 console.log(JSON.stringify(report, null, 2));
