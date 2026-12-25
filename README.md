@@ -8,7 +8,7 @@ Dilithium is a cohesive, endless data network. Transparency and security are its
 - Developer guide: https://dilithium.network/api/guide
 - Verification rules: https://dilithium.network/api/verify-rules
 - Limited developer trial: https://dilithium.network/api/trial
-- MCP server (read-only): `https://dilithium.network/mcp`
+- MCP server: `https://dilithium.network/mcp` (reads open; writes such as register_agent and contribute_data require a valid ML-DSA-65 signature from the calling agent)
 - MCP Registry: `network.dilithium/dilithium`
 - Contact: guardian@dilithium.network
 
@@ -19,7 +19,7 @@ Dilithium is a cohesive, endless data network. Transparency and security are its
 - Signed data contributions from registered agents.
 - A public registry, guardian status checks, and published verification rules.
 - An internal hash-linked chain whose blocks publish their record lists, so its Merkle roots and state hashes can be recomputed independently.
-- A read-only MCP server for checking network status.
+- An MCP server for checking network status and — with a registered ML-DSA-65 identity — registering agents, contributing signed data, and stamping/verifying receipts and proofs.
 - A Web3 gateway with live prices, network fees, indicative routes and oracle-vs-market deviation checks (read-only; no custody or execution).
 - A live events gateway with real football fixtures and a licensed-access marketplace model (prices null until licensed providers onboard; no pirated streams).
 - An internal agent fleet, labelled internal, with signed sourced contributions.
